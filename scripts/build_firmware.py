@@ -89,7 +89,14 @@ def rebuild_ubnt_firmware(version: str, header_raw: bytes, parts: list, trailer:
         out.extend(struct.pack(">I", pcrc))
         out.extend(part["footer_pad"])
 
-    out.extend(trailer)
+    end_idx = trailer.rfind(b"END.")
+    if end_idx != -1:
+        out.extend(trailer[: end_idx + 4])
+        global_crc = zlib.crc32(out[:-4]) & 0xFFFFFFFF
+        out.extend(struct.pack(">I", global_crc))
+        out.extend(trailer[end_idx + 8 :])
+    else:
+        out.extend(trailer)
     return bytes(out)
 
 
