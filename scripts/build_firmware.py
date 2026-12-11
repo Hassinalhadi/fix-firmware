@@ -2,6 +2,8 @@
 """
 Ubiquiti airOS XW (AR934x) Firmware Unpacker, Network Optimizer & Repacker.
 Designed for XW.v6.3.24-cs (SquashFS 4.0 LZMA, 128KB block size).
+Tuned for PPPoE-over-ath0 (ppp0) setups: MSS clamping, fq_codel on ppp0,
+expanded dnsmasq cache, and AR934x-safe TCP/IP sysctl tuning.
 """
 
 import argparse
@@ -80,7 +82,6 @@ def rebuild_ubnt_firmware(version: str, header_raw: bytes, parts: list, trailer:
                 f"Partition '{part['name']}' size {len(payload)} exceeds max {part['psize']}"
             )
         p_hdr = bytearray(part["header_raw"])
-        # Update data_size (vals[7] at offset 20 + 7*4 = 48)
         struct.pack_into(">I", p_hdr, 48, len(payload))
         chunk = bytes(p_hdr) + payload
         pcrc = zlib.crc32(chunk) & 0xFFFFFFFF
@@ -93,14 +94,15 @@ def rebuild_ubnt_firmware(version: str, header_raw: bytes, parts: list, trailer:
 
 
 def apply_internet_optimizations(rootfs_dir: Path, enable_qos: bool, custom_dns: bool):
-    """Inject safe AR934x network & latency optimizations into rootfs."""
+    """Inject AR934x + PPPoE (ppp0) network & browsing optimizations into rootfs."""
     etc_dir = rootfs_dir / "etc"
     usr_etc_dir = rootfs_dir / "usr" / "etc"
     usr_etc_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Kernel sysctl tuning (safe for 64MB RAM AR934x)
     sysctl_script = usr_etc_dir / "netboost_sysctl.sh"
-    sysctl_content = """#!/bin/sh
+    sysctl_script.write_text(
+        """#!/bin/sh
 # Internet & TCP/IP Performance Tuning for airOS XW (AR934x)
 apply_sysctl() {
     sysctl -w "$1=$2" >/dev/null 2>&1 || true
@@ -114,38 +116,45 @@ apply_sysctl net.core.wmem_default 131072
 apply_sysctl net.ipv4.tcp_rmem "4096 87380 262144"
 apply_sysctl net.ipv4.tcp_wmem "4096 65536 262144"
 
-# TCP efficiency & responsiveness
+# TCP efficiency, browsing responsiveness & conntrack stability
 apply_sysctl net.ipv4.tcp_window_scaling 1
 apply_sysctl net.ipv4.tcp_sack 1
 apply_sysctl net.ipv4.tcp_timestamps 1
 apply_sysctl net.ipv4.tcp_no_metrics_save 1
 apply_sysctl net.ipv4.tcp_fin_timeout 20
 apply_sysctl net.ipv4.tcp_keepalive_time 600
+apply_sysctl net.ipv4.ip_no_pmtu_disc 0
 apply_sysctl net.core.netdev_max_backlog 2500
 
-# Anti-bufferbloat queue discipline (fq_codel if kernel supports it)
+# Anti-bufferbloat queue discipline
 apply_sysctl net.core.default_qdisc fq_codel
 apply_sysctl net.ipv4.tcp_congestion_control cubic
-"""
-    sysctl_script.write_text(sysctl_content, encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
     os.chmod(sysctl_script, 0o755)
 
-    # 2. Interface queue & QoS latency optimization script
+    # 2. Interface queue, PPPoE MSS clamping & QoS script
     qos_script = usr_etc_dir / "netboost_qos.sh"
     qos_lines = [
         "#!/bin/sh",
-        "# Interface TX queue & low-latency packet prioritization",
-        "for iface in eth0 ath0 br0; do",
+        "# Interface TX queue, PPPoE MSS clamping & Anti-Bufferbloat QoS",
+        "for iface in eth0 ath0 br0 ppp0; do",
         "    if [ -d \"/sys/class/net/$iface\" ]; then",
         "        ip link set dev \"$iface\" txqueuelen 1000 >/dev/null 2>&1 || true",
         "    fi",
         "done",
+        "",
+        "# Fix slow page loads / stalled downloads over PPPoE via TCP MSS clamping",
+        "if command -v iptables >/dev/null 2>&1; then",
+        "    iptables -t mangle -C FORWARD -o ppp0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || \\",
+        "    iptables -t mangle -A FORWARD -o ppp0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true",
+        "fi",
     ]
     if enable_qos:
         qos_lines.extend([
-            "# Apply fq_codel or sfq to active interfaces to reduce ping spikes under load",
             "if command -v tc >/dev/null 2>&1; then",
-            "    for iface in eth0 ath0; do",
+            "    for iface in ppp0 eth0 ath0; do",
             "        if [ -d \"/sys/class/net/$iface\" ]; then",
             "            tc qdisc replace dev \"$iface\" root fq_codel 2>/dev/null || \\",
             "            tc qdisc replace dev \"$iface\" root sfq perturb 10 2>/dev/null || true",
@@ -153,21 +162,48 @@ apply_sysctl net.ipv4.tcp_congestion_control cubic
             "    done",
             "fi",
         ])
-    if custom_dns:
-        qos_lines.extend([
-            "# Append fast fallback DNS servers if not already present",
-            "if [ -f /etc/resolv.conf ]; then",
-            "    grep -q '1.1.1.1' /etc/resolv.conf || echo 'nameserver 1.1.1.1' >> /etc/resolv.conf",
-            "    grep -q '8.8.8.8' /etc/resolv.conf || echo 'nameserver 8.8.8.8' >> /etc/resolv.conf",
-            "fi",
-        ])
     qos_script.write_text("\n".join(qos_lines) + "\n", encoding="utf-8")
     os.chmod(qos_script, 0o755)
 
-    # 3. Hook into system startup (rc.poststart / init.d)
+    # 3. dnsmasq cache expansion (default airOS cachesize=150 is too small) + fast DNS
+    dns_script = usr_etc_dir / "netboost_dns.sh"
+    dns_lines = [
+        "#!/bin/sh",
+        "if [ -f /etc/dnsmasq.conf ]; then",
+        "    if grep -q '^cache-size=' /etc/dnsmasq.conf; then",
+        "        sed -i 's/^cache-size=.*/cache-size=1500/' /etc/dnsmasq.conf",
+        "    else",
+        "        echo 'cache-size=1500' >> /etc/dnsmasq.conf",
+        "    fi",
+        "    grep -q '^dns-forward-max=' /etc/dnsmasq.conf || echo 'dns-forward-max=300' >> /etc/dnsmasq.conf",
+    ]
+    if custom_dns:
+        dns_lines.extend([
+            "    grep -q '^server=1.1.1.1' /etc/dnsmasq.conf || echo 'server=1.1.1.1' >> /etc/dnsmasq.conf",
+            "    grep -q '^server=8.8.8.8' /etc/dnsmasq.conf || echo 'server=8.8.8.8' >> /etc/dnsmasq.conf",
+        ])
+    dns_lines.extend([
+        "    killall -HUP dnsmasq 2>/dev/null || true",
+        "fi",
+    ])
+    dns_script.write_text("\n".join(dns_lines) + "\n", encoding="utf-8")
+    os.chmod(dns_script, 0o755)
+
+    # 4. Hook into PPPoE ip-up.d so ppp0 reconnects automatically re-apply QoS/MSS
+    ppp_ipup_dir = etc_dir / "ppp" / "ip-up.d"
+    ppp_ipup_dir.mkdir(parents=True, exist_ok=True)
+    ppp_hook = ppp_ipup_dir / "99-netboost"
+    ppp_hook.write_text(
+        "#!/bin/sh\n[ -x /usr/etc/netboost_qos.sh ] && /usr/etc/netboost_qos.sh\n",
+        encoding="utf-8",
+    )
+    os.chmod(ppp_hook, 0o755)
+
+    # 5. Hook into system startup (rc.poststart)
     hook_block = (
         "\n# --- NetBoost Internet Optimization ---\n"
         "[ -x /usr/etc/netboost_sysctl.sh ] && /usr/etc/netboost_sysctl.sh\n"
+        "[ -x /usr/etc/netboost_dns.sh ] && /usr/etc/netboost_dns.sh\n"
         "[ -x /usr/etc/netboost_qos.sh ] && /usr/etc/netboost_qos.sh\n"
     )
     rc_poststart = etc_dir / "persistent" / "rc.poststart"
@@ -225,7 +261,6 @@ def main():
     )
 
     new_rootfs_img = workdir / "rootfs_new.squashfs"
-    # Match original SquashFS 4.0 LZMA 128KB block size
     subprocess.run(
         ["mksquashfs", str(rootfs_dir), str(new_rootfs_img), "-comp", "lzma", "-b", "131072", "-noappend"],
         check=True,
