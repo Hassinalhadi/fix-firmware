@@ -1,0 +1,69 @@
+name: Build Custom XW Firmware (Internet Boost)
+
+on:
+  workflow_dispatch:
+    inputs:
+      firmware_file:
+        description: "اسم ملف الفيرموير الأساسي في المستودع"
+        required: true
+        default: "XW.v6.3.24-cs.33508.251204.1816.bin"
+      version_suffix:
+        description: "لاحقة الإصدار المخصص"
+        required: true
+        default: "netboost"
+      enable_qos:
+        description: "تفعيل تقليل البنج وتحسين استقرار الإنترنت (Anti-Bufferbloat)"
+        type: boolean
+        default: true
+      custom_dns:
+        description: "تفعيل DNS سريع (1.1.1.1 / 8.8.8.8)"
+        type: boolean
+        default: true
+  push:
+    branches:
+      - main
+    paths:
+      - "scripts/**"
+      - ".github/workflows/build-firmware.yml"
+
+jobs:
+  build-firmware:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install SquashFS & build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools python3
+
+      - name: Build optimized firmware
+        env:
+          INPUT_BIN: ${{ inputs.firmware_file || 'XW.v6.3.24-cs.33508.251204.1816.bin' }}
+          VERSION_SUFFIX: ${{ inputs.version_suffix || 'netboost' }}
+          ENABLE_QOS: ${{ inputs.enable_qos || 'true' }}
+          CUSTOM_DNS: ${{ inputs.custom_dns || 'true' }}
+        run: |
+          mkdir -p dist work
+          sudo python3 scripts/build_firmware.py \
+            --input "$INPUT_BIN" \
+            --output "dist/XW.v6.3.24-cs-${VERSION_SUFFIX}.bin" \
+            --workdir "work" \
+            --suffix "$VERSION_SUFFIX" \
+            --qos "$ENABLE_QOS" \
+            --dns "$CUSTOM_DNS"
+
+      - name: Verify output firmware
+        run: |
+          ls -lh dist/
+          sha256sum dist/*.bin > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload built firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: XW-Custom-NetBoost-Firmware
+          path: dist/*
+          retention-days: 30
